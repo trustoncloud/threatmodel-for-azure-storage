@@ -3,8 +3,12 @@ name: Generate artifact from ThreatModel JSON
 on:
   push:
     branches: [ main ]
+    # Everything the generated outputs depend on, so a change to any of them
+    # regenerates (or closes) the bot pull request instead of leaving it stale.
     paths:
       - '*.json'
+      - '.github/scripts/**'
+      - '.github/workflows/generate-artifacts.yml'
   workflow_dispatch:
 
 env:
@@ -13,6 +17,7 @@ env:
 permissions:
   id-token: write
   contents: write
+  pull-requests: write
   actions: read
 
 jobs:
@@ -60,29 +65,46 @@ jobs:
         run: |
           python .github/scripts/render.py
 
-      - name: Commit and push generated outputs
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add "img" "${XML_NAME}"
-          if git diff --cached --quiet; then
-            echo "No changes to commit"
-          else
-            git commit -m "Generate DFD artefacts"
-            git push
-          fi
-
       - name: Upload DFD XML artifact
         uses: actions/upload-artifact@v7
         with:
           name: dfd-xml
           path: ${{ env.XML_NAME }}
 
+      # Releases ship the ThreatModel files, so only a change to them, or a
+      # manual run, publishes one. Runs started by the render scripts or this
+      # workflow only refresh the generated outputs. When a push cannot be
+      # checked, nothing is published and the run says so.
+      - name: Check whether the ThreatModel JSON changed
+        id: json
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          rc=2
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ -n "$BEFORE" ] \
+             && [ "$BEFORE" != 0000000000000000000000000000000000000000 ] \
+             && git fetch --quiet --depth=1 origin "$BEFORE"; then
+            rc=0
+            git diff --quiet "$BEFORE" "$GITHUB_SHA" -- ':(glob)*.json' || rc=$?
+          fi
+          case $rc in
+            0) echo "changed=false" >> "$GITHUB_OUTPUT" ;;
+            1) echo "changed=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::warning::Could not tell whether a ThreatModel JSON changed, so no release was published. Run this workflow manually to publish one."
+               echo "changed=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+
       - name: Compute release tag
+        if: steps.json.outputs.changed == 'true'
         run: |
           python -c "import time,datetime; print('RELEASE_TAG=%s-%d'%(datetime.datetime.utcnow().strftime('%Y%m%d'), int(time.time())))" >> $GITHUB_ENV
 
       - name: Create release
+        if: steps.json.outputs.changed == 'true'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
@@ -92,3 +114,89 @@ jobs:
             *.docx
             *.pdf
             *.json
+
+      # main requires a pull request approved by main-approvers (the "Owner
+      # approval required" ruleset), and github-actions is deliberately not
+      # exempt: an exemption would let any workflow push to main unreviewed.
+      # So the generated files go to one bot branch per base branch and land
+      # through a pull request. This step runs last so the release above never
+      # waits on it. Opening the pull request needs the repository setting
+      # "Allow GitHub Actions to create and approve pull requests"
+      # (Settings > Actions > General > Workflow permissions).
+      - name: Propose generated outputs in a pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.ref_name }}
+          BRANCH: bot/dfd-artefacts-${{ github.ref_name }}
+        run: |
+          # Only a run whose render inputs match the branch's current tip may
+          # touch the bot pull request. If they changed after this run's commit,
+          # the run for that change owns it, so an older run finishing late can
+          # neither overwrite nor close newer outputs.
+          inputs=(':(glob)*.json' .github/scripts .github/workflows/generate-artifacts.yml)
+          git fetch --quiet --depth=1 origin "$BASE"
+          rc=0
+          git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- "${inputs[@]}" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            [ "$rc" -eq 1 ] || exit "$rc"   # 1 means the inputs differ; anything else is an error
+            echo "The render inputs on ${BASE} changed after ${GITHUB_SHA}; the run for that change proposes the outputs."
+            exit 0
+          fi
+          open_pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base "$BASE" \
+                      --state open --json number --jq '.[].number')
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add "img" "${XML_NAME}"
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            # A pull request left open by an earlier run would now be stale.
+            if [ -n "$open_pr" ]; then
+              gh pr close "$open_pr" --repo "$GITHUB_REPOSITORY" --delete-branch \
+                --comment "Closed by run ${GITHUB_RUN_ID}: the outputs generated from ${GITHUB_SHA} already match ${BASE}."
+            fi
+            exit 0
+          fi
+          git commit -m "Generate DFD artefacts"
+          # Rebuilt from this run's commit every time, so an open pull request
+          # always carries the latest generated outputs.
+          git push --force origin "HEAD:refs/heads/${BRANCH}"
+          if [ -n "$open_pr" ]; then
+            echo "Updated pull request #${open_pr} from ${BRANCH}"
+            exit 0
+          fi
+          if ! gh pr create --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base "$BASE" \
+                 --title "Generate DFD artefacts" \
+                 --body "DFD images and draw.io XML regenerated from ${GITHUB_SHA} by run ${GITHUB_RUN_ID}."; then
+            echo "::error::Could not open the pull request; the outputs are on branch ${BRANCH}. Enable 'Allow GitHub Actions to create and approve pull requests' (Settings > Actions > General) or open it by hand."
+            exit 1
+          fi
+
+      # When this run fails, the open bot pull request may carry outputs from
+      # render inputs that no longer match the branch. The bot commit sits on
+      # the commit it was rendered from, so the pull request is stale exactly
+      # when the inputs there differ from those at the branch tip: close it
+      # then, and leave a current one open.
+      - name: Close a stale generated-outputs pull request
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.ref_name }}
+          BRANCH: bot/dfd-artefacts-${{ github.ref_name }}
+        run: |
+          open_pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base "$BASE" \
+                      --state open --json number --jq '.[].number')
+          if [ -z "$open_pr" ]; then
+            exit 0
+          fi
+          inputs=(':(glob)*.json' .github/scripts .github/workflows/generate-artifacts.yml)
+          git fetch --quiet --depth=2 origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
+          rendered_from=$(git rev-parse "refs/remotes/origin/${BRANCH}^")
+          git fetch --quiet --depth=1 origin "$BASE"
+          rc=0
+          git diff --quiet "$rendered_from" FETCH_HEAD -- "${inputs[@]}" || rc=$?
+          case $rc in
+            0) echo "Pull request #${open_pr} was rendered from the current inputs; leaving it open." ;;
+            1) gh pr close "$open_pr" --repo "$GITHUB_REPOSITORY" \
+                 --comment "Closed by failed run ${GITHUB_RUN_ID}: rendered from ${rendered_from}, whose inputs no longer match ${BASE}. Re-run the workflow to regenerate." ;;
+            *) exit "$rc" ;;
+          esac
